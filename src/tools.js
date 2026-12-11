@@ -26,6 +26,17 @@ function goalLines(rows) {
   return rows.map((g) => `[${g.status}] ${g.id} - ${g.title}${g.validation ? ` (${g.validation})` : ''}`).join('\n');
 }
 
+/** Tools that only read state; every other tool changes it. */
+const READ_ONLY_TOOLS = new Set(['status', 'get_effective_scope']);
+
+/**
+ * Calls that can discard recorded state get a snapshot first: a reset, a superseding base scope,
+ * and a goal list that may drop goals.
+ */
+function discards(name, args) {
+  return (name === 'init_project' && Boolean(args.reset)) || name === 'record_scope' || name === 'set_goals';
+}
+
 const workspaceArg = z
   .string()
   .optional()
@@ -55,9 +66,20 @@ export function registerTools(server, target) {
     registerTool(name, definition, handler) {
       const inputSchema = { ...(definition.inputSchema ?? {}), workspace: workspaceArg };
       return server.registerTool(name, { ...definition, inputSchema }, (args = {}, extra) => {
+        const writes = !READ_ONLY_TOOLS.has(name);
+        // S-06: DSH sends no caller identity, so roles cannot be checked here. A server started
+        // with SCOPE_MCP_READ_ONLY=1 refuses every write; any other server journals each write
+        // and snapshots the state before a call that can discard it.
+        if (writes && process.env.SCOPE_MCP_READ_ONLY === '1') {
+          return { ...text(`${name} changes project state; this scope-mcp server is read-only`), isError: true };
+        }
         const resolved = resolve(args.workspace);
         if (resolved.error) return { ...text(resolved.error), isError: true };
         current = resolved.store;
+        if (writes) {
+          if (discards(name, args)) current.snapshot(name);
+          current.journal(name, args);
+        }
         try {
           return handler(args, extra);
         } finally {

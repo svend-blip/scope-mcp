@@ -5,7 +5,7 @@
  * planning logic: this module stores and reports, the model reasons.
  */
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -14,6 +14,15 @@ export const COVERAGE_STATUSES = ['fulfilled', 'deferred', 'missing'];
 
 /** How many checkpoint rows to keep; older ones carry nothing a resume needs. */
 export const CHECKPOINT_KEEP = 50;
+
+/**
+ * How many snapshots to keep. Callers cannot be told apart (DSH shares one server between all
+ * sessions and sends no caller identity), so state that a tool call can wipe is copied first.
+ */
+export const SNAPSHOT_KEEP = 20;
+
+/** How many characters of a call's arguments the write journal keeps. */
+export const JOURNAL_ARGS_MAX = 4000;
 
 /** Expand a leading `~` the way Harness does, using the platform home. */
 export function expandHomePath(value) {
@@ -51,6 +60,7 @@ function truncate(value, max) {
 export class ProjectState {
   constructor(dbPath = defaultDbPath()) {
     if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
+    this.dbPath = dbPath;
     this.db = new DatabaseSync(dbPath);
     this.db.exec(
       'PRAGMA journal_mode = WAL;' +
@@ -81,12 +91,45 @@ export class ProjectState {
              at TEXT NOT NULL,
              title TEXT NOT NULL DEFAULT '',
              text TEXT NOT NULL,
-             active INTEGER NOT NULL DEFAULT 1);`
+             active INTEGER NOT NULL DEFAULT 1);
+         CREATE TABLE IF NOT EXISTS journal (
+             seq INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, tool TEXT NOT NULL,
+             args TEXT NOT NULL);`
     );
   }
 
   close() {
     this.db.close();
+  }
+
+  // ---- write journal and snapshots ---------------------------------------
+
+  /** Append one state-changing tool call, before it runs. The journal is never pruned. */
+  journal(tool, args = {}) {
+    const { workspace: _workspace, ...rest } = args;
+    this.db
+      .prepare('INSERT INTO journal (at, tool, args) VALUES (?, ?, ?)')
+      .run(now(), String(tool), truncate(JSON.stringify(rest), JOURNAL_ARGS_MAX));
+  }
+
+  journalRows(limit = 20) {
+    return this.db.prepare('SELECT * FROM journal ORDER BY seq DESC LIMIT ?').all(Number(limit)).reverse();
+  }
+
+  /**
+   * Copy the state file to .scope-mcp/snapshots/ before a call that can discard state, keeping
+   * the newest SNAPSHOT_KEEP copies. Returns the copy's path, or null for an in-memory store.
+   */
+  snapshot(reason) {
+    if (this.dbPath === ':memory:') return null;
+    const dir = join(dirname(this.dbPath), 'snapshots');
+    mkdirSync(dir, { recursive: true });
+    const stamp = now().replace(/[:.]/g, '-');
+    const path = join(dir, `state-${stamp}-${String(reason).replace(/[^a-z0-9_-]/gi, '')}.db`);
+    this.db.prepare('VACUUM INTO ?').run(path);
+    const copies = readdirSync(dir).filter((name) => name.startsWith('state-') && name.endsWith('.db')).sort();
+    for (const name of copies.slice(0, Math.max(0, copies.length - SNAPSHOT_KEEP))) rmSync(join(dir, name));
+    return path;
   }
 
   // ---- meta -------------------------------------------------------------
