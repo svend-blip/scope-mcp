@@ -901,6 +901,16 @@ WORK → turn boundary → checkpoint written → compaction/reset → brief inj
 
 With the hooks row configured, a fresh context already holds the goal and next action; the opening move is then `status` only when more detail is needed. Large scope documents stay on disk until something actually needs them — a brief, counts, and one call to fetch the text.
 
+## Who may write — and what the server can enforce
+
+scope-mcp cannot tell its callers apart: DSH Web shares one server between all sessions and a `tools/call` carries no session or role. A per-role check at the server is therefore not possible with today's DSH. What the server does instead:
+
+* **Read-only mode.** Started with `SCOPE_MCP_READ_ONLY=1`, every tool except `status` and `get_effective_scope` answers an error and writes nothing. Register such an instance for any profile or preset whose sessions should only read.
+* **Write journal.** Every state-changing call is appended to the `journal` table (time, tool, arguments without `workspace`) before it runs; the journal is never pruned. `sqlite3 .scope-mcp/state.db 'select seq,at,tool,args from journal order by seq desc limit 20;'`
+* **Snapshots before discarding calls.** `init_project` with `reset=true`, `record_scope` (supersedes the base) and `set_goals` (may drop goals) first copy the state file to `.scope-mcp/snapshots/state-<time>-<tool>.db`; the newest 20 are kept. To undo, stop the sessions and copy a snapshot over `state.db`.
+
+Delegated children should not see scope-mcp at all: the dsh-two-loop `execloop` preset masks every profile MCP tool (hooks also do nothing in children).
+
 ## Inspect current state
 
 From inside a session: the `status` tool. From a shell:
